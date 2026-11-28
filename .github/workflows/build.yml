@@ -3,10 +3,12 @@ name: Loconautics Builder
 # Shows up in the Actions list as e.g. "Build Loconautics 0.1.5BETA"
 run-name: "Build ${{ inputs.jar_name || 'Loconautics' }} ${{ inputs.version }}"
 
-# This workflow does NOT compile code. It takes the finished mod that is in your repo
-# (the loconautics-0_1_4BETA.zip you upload, or the extracted mod files) and packs it
-# into a .jar with your name, changelog and icon.
-# To compile real source code, use build-gradle.yml instead.
+# This workflow does NOT compile code. It takes a finished Loconautics jar and packs it
+# into a .jar with your name, changelog and icon. It finds the finished mod here:
+#  1. extracted mod files in your repo (a META-INF/neoforge.mods.toml folder)
+#  2. a .zip or .jar in your repo that contains the mod (newest name wins)
+#  3. nothing in the repo? It downloads the official release jar from UPSTREAM_REPO
+# To COMPILE source code instead, use build-gradle.yml.
 #
 # Two ways to start a build:
 #  1. Automatically on every push/commit (name "Loconautics", changelog = commit message)
@@ -32,6 +34,11 @@ on:
         required: true
         default: "No changelog provided"
         type: string
+      release_tag:
+        description: "Optional: official release tag to download when your repo has no mod. Empty = newest stable"
+        required: false
+        default: ""
+        type: string
       publish_release:
         description: "Also publish the jar as a GitHub Release (easy direct download on phone)"
         required: false
@@ -46,6 +53,8 @@ env:
   # (it ends up as icon.png at the root of the jar, which is what the mod's
   # neoforge.mods.toml logoFile="icon.png" points to).
   ICON_SOURCE: custom_icon.png
+  # Where the official releases come from when your repo has no mod of its own
+  UPSTREAM_REPO: Creators-of-Locomotion/Create-Loconautics
 
 jobs:
   build:
@@ -87,19 +96,20 @@ jobs:
           echo "Changelog:"
           cat changelog.md
 
-      # Finds the finished mod in the repo, in this order:
-      #  1. extracted mod files (a META-INF/neoforge.mods.toml folder)
-      #  2. a .zip or .jar that contains META-INF/neoforge.mods.toml (newest name wins)
       - name: Locate the mod files
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           LOG="$GITHUB_WORKSPACE/build.log"
           MODS_RE='(^|/)META-INF/(neoforge\.)?mods\.toml$'
+          shopt -s nullglob
 
           # shortest path first
           shortest() { awk '{print length($0), $0}' | sort -n | cut -d' ' -f2- | sed -n 1p; }
 
-          # 1. extracted files
+          # 1. extracted files in the repo
           META="$(find . -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) -not -path './.git/*' | shortest)"
           if [ -n "$META" ]; then
             DIR="$(dirname "$(dirname "$META")")"
@@ -109,14 +119,47 @@ jobs:
             exit 0
           fi
 
-          # 2. a zip or jar holding the mod
+          # 2. a zip or jar in the repo that holds the mod
           PICK=""
+          DESC=""
           CANDIDATES="$(find . -maxdepth 3 -type f \( -iname '*.zip' -o -iname '*.jar' \) -not -path './.git/*' | sort -V)"
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             LIST="$(unzip -Z1 "$f" 2>/dev/null || true)"
             if grep -Eq "$MODS_RE" <<< "$LIST"; then PICK="$f"; fi
           done <<< "$CANDIDATES"
+          if [ -n "$PICK" ]; then
+            DESC="$PICK"
+            echo "Using the mod inside: $PICK" | tee -a "$LOG"
+          fi
+
+          # 3. nothing in the repo: download the official release jar
+          if [ -z "$PICK" ]; then
+            echo "No mod in the repo. Trying the official releases of $UPSTREAM_REPO" | tee -a "$LOG"
+            TAG="$RELEASE_TAG"
+            if [ -z "$TAG" ]; then
+              TAG="$(gh release list --repo "$UPSTREAM_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty' 2>>"$LOG" || true)"
+            fi
+            if [ -z "$TAG" ]; then
+              TAG="$(gh release list --repo "$UPSTREAM_REPO" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>>"$LOG" || true)"
+            fi
+            if [ -n "$TAG" ]; then
+              echo "Downloading the jar from release $TAG" | tee -a "$LOG"
+              DL="$RUNNER_TEMP/download"
+              rm -rf "$DL"
+              mkdir -p "$DL"
+              if gh release download "$TAG" --repo "$UPSTREAM_REPO" --pattern '*.jar' --dir "$DL" >> "$LOG" 2>&1; then
+                for f in "$DL"/*.jar; do
+                  case "$f" in
+                    *-sources.jar|*-javadoc.jar|*-dev.jar|*-slim.jar) continue ;;
+                  esac
+                  PICK="$f"
+                  break
+                done
+                if [ -n "$PICK" ]; then DESC="official release $TAG of $UPSTREAM_REPO"; fi
+              fi
+            fi
+          fi
 
           if [ -n "$PICK" ]; then
             EXTRACT="$RUNNER_TEMP/modsrc"
@@ -124,24 +167,29 @@ jobs:
             mkdir -p "$EXTRACT"
             unzip -q "$PICK" -d "$EXTRACT"
             META="$(find "$EXTRACT" -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) | shortest)"
+            if [ -z "$META" ]; then
+              echo "::error::$PICK does not look like a NeoForge mod (no META-INF/neoforge.mods.toml)" | tee -a "$LOG"
+              exit 1
+            fi
             DIR="$(dirname "$(dirname "$META")")"
             echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
-            echo "SOURCE_DESC=$PICK" >> "$GITHUB_ENV"
-            echo "Using the mod inside: $PICK" | tee -a "$LOG"
+            echo "SOURCE_DESC=$DESC" >> "$GITHUB_ENV"
+            echo "Mod found: $DESC" | tee -a "$LOG"
             exit 0
           fi
 
           {
-            echo "ERROR: no mod found in this repo."
+            echo "ERROR: no mod found in this repo, and none could be downloaded from"
+            echo "the official releases of $UPSTREAM_REPO (see the lines above for why)."
             echo
-            echo "Upload your mod zip (for example loconautics-0_1_4BETA.zip) to the repo root:"
+            echo "Fix: upload your mod zip (for example loconautics-0_1_4BETA.zip) to the repo root:"
             echo "  GitHub > your repo > Add file > Upload files > pick the zip > Commit."
             echo "It must contain META-INF/neoforge.mods.toml (the finished mod, not source code)."
             echo
             echo "Files in the repo (top 3 levels):"
             find . -maxdepth 3 -not -path './.git/*' | sort | sed -n 1,200p
           } | tee -a "$LOG"
-          echo "::error::No mod zip/jar or extracted mod files found in the repo (see the log)"
+          echo "::error::No mod found in the repo or the official releases (see the log)"
           exit 1
 
       - name: Apply custom icon
@@ -198,7 +246,7 @@ jobs:
             echo "## ${OUT_NAME}.jar built"
             echo
             echo "> **Packed, not compiled.** Made from: ${SOURCE_DESC}."
-            echo "> The code is unchanged. Code changes need the mod source and build-gradle.yml."
+            echo "> The code is unchanged. To compile source code use build-gradle.yml."
             echo
             echo "### Changelog"
             cat changelog.md
