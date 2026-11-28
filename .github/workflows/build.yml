@@ -3,9 +3,13 @@ name: Loconautics Builder
 # Shows up in the Actions list as e.g. "Build Loconautics 0.1.5BETA"
 run-name: "Build ${{ inputs.jar_name || 'Loconautics' }} ${{ inputs.version }}"
 
+# This workflow does NOT compile code. It takes the finished mod that is in your repo
+# (the loconautics-0_1_4BETA.zip you upload, or the extracted mod files) and packs it
+# into a .jar with your name, changelog and icon.
+# To compile real source code, use build-gradle.yml instead.
+#
 # Two ways to start a build:
-#  1. Automatically on every push/commit (uses the defaults: name "Loconautics",
-#     changelog = your commit message)
+#  1. Automatically on every push/commit (name "Loconautics", changelog = commit message)
 #  2. Manually: Actions > Loconautics Builder > Run workflow (custom name/changelog)
 on:
   push:
@@ -14,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       jar_name:
-        description: "Name of the compiled jar (without .jar)"
+        description: "Name of the jar (without .jar)"
         required: true
         default: "Loconautics"
         type: string
@@ -46,7 +50,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -83,118 +87,75 @@ jobs:
           echo "Changelog:"
           cat changelog.md
 
-      # Decide how to build:
-      #  gradle = a Gradle project (build.gradle / settings.gradle) exists in the repo,
-      #           in the root or in a subfolder -> compile it
-      #  repack = no source, but the repo holds the compiled mod files
-      #           (META-INF/neoforge.mods.toml, classes, assets) -> zip them into a jar
-      - name: Locate project
+      # Finds the finished mod in the repo, in this order:
+      #  1. extracted mod files (a META-INF/neoforge.mods.toml folder)
+      #  2. a .zip or .jar that contains META-INF/neoforge.mods.toml (newest name wins)
+      - name: Locate the mod files
         shell: bash
         run: |
           LOG="$GITHUB_WORKSPACE/build.log"
+          MODS_RE='(^|/)META-INF/(neoforge\.)?mods\.toml$'
 
-          # shortest path first, so the root project wins over nested ones
+          # shortest path first
           shortest() { awk '{print length($0), $0}' | sort -n | cut -d' ' -f2- | sed -n 1p; }
 
-          GRADLE_FILE="$(find . -maxdepth 4 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' -o -name 'build.gradle' -o -name 'build.gradle.kts' \) -not -path './.git/*' | shortest)"
-
-          if [ -n "$GRADLE_FILE" ]; then
-            DIR="$(dirname "$GRADLE_FILE")"
-            echo "MODE=gradle" >> "$GITHUB_ENV"
-            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
-            echo "Gradle project found in: $DIR" | tee -a "$LOG"
-            exit 0
-          fi
-
+          # 1. extracted files
           META="$(find . -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) -not -path './.git/*' | shortest)"
           if [ -n "$META" ]; then
             DIR="$(dirname "$(dirname "$META")")"
-            echo "MODE=repack" >> "$GITHUB_ENV"
             echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
-            {
-              echo "No Gradle project (build.gradle / settings.gradle) in this repo."
-              echo "Found precompiled mod files in: $DIR"
-              echo "Nothing can be compiled, so the files will be repacked into a jar."
-            } | tee -a "$LOG"
+            echo "SOURCE_DESC=extracted mod files in $DIR" >> "$GITHUB_ENV"
+            echo "Using the extracted mod files in: $DIR" | tee -a "$LOG"
+            exit 0
+          fi
+
+          # 2. a zip or jar holding the mod
+          PICK=""
+          CANDIDATES="$(find . -maxdepth 3 -type f \( -iname '*.zip' -o -iname '*.jar' \) -not -path './.git/*' | sort -V)"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            LIST="$(unzip -Z1 "$f" 2>/dev/null || true)"
+            if grep -Eq "$MODS_RE" <<< "$LIST"; then PICK="$f"; fi
+          done <<< "$CANDIDATES"
+
+          if [ -n "$PICK" ]; then
+            EXTRACT="$RUNNER_TEMP/modsrc"
+            rm -rf "$EXTRACT"
+            mkdir -p "$EXTRACT"
+            unzip -q "$PICK" -d "$EXTRACT"
+            META="$(find "$EXTRACT" -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) | shortest)"
+            DIR="$(dirname "$(dirname "$META")")"
+            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+            echo "SOURCE_DESC=$PICK" >> "$GITHUB_ENV"
+            echo "Using the mod inside: $PICK" | tee -a "$LOG"
             exit 0
           fi
 
           {
-            echo "ERROR: this repo has no Gradle project and no compiled mod files."
-            echo "Expected a build.gradle / settings.gradle (the mod source), or a"
-            echo "META-INF/neoforge.mods.toml with the compiled classes and assets."
+            echo "ERROR: no mod found in this repo."
+            echo
+            echo "Upload your mod zip (for example loconautics-0_1_4BETA.zip) to the repo root:"
+            echo "  GitHub > your repo > Add file > Upload files > pick the zip > Commit."
+            echo "It must contain META-INF/neoforge.mods.toml (the finished mod, not source code)."
             echo
             echo "Files in the repo (top 3 levels):"
             find . -maxdepth 3 -not -path './.git/*' | sort | sed -n 1,200p
           } | tee -a "$LOG"
-          echo "::error::No Gradle project and no compiled mod files found in the repo (see the log)"
+          echo "::error::No mod zip/jar or extracted mod files found in the repo (see the log)"
           exit 1
-
-      - name: Set up Java 21
-        if: env.MODE == 'gradle'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Set up Gradle
-        if: env.MODE == 'gradle'
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Apply custom icon
         shell: bash
         run: |
-          if [ "$MODE" = "gradle" ]; then
-            DEST="$PROJECT_DIR/src/main/resources/icon.png"
-          else
-            DEST="$PROJECT_DIR/icon.png"
-          fi
+          DEST="$PROJECT_DIR/icon.png"
           if [ -f "$ICON_SOURCE" ]; then
-            mkdir -p "$(dirname "$DEST")"
             cp "$ICON_SOURCE" "$DEST"
-            echo "Custom icon copied from $ICON_SOURCE to $DEST"
+            echo "Custom icon copied from $ICON_SOURCE into the mod"
           else
-            echo "::warning::$ICON_SOURCE not found in the repo root, keeping the icon already in the project"
+            echo "::warning::$ICON_SOURCE not found in the repo root, keeping the icon already in the mod"
           fi
 
-      - name: Build with Gradle
-        if: env.MODE == 'gradle'
-        shell: bash # bash with pipefail, so a Gradle failure is not hidden by tee
-        run: |
-          cd "$PROJECT_DIR"
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
-          else
-            echo "No gradlew found, using the runner's Gradle" | tee -a "$GITHUB_WORKSPACE/build.log"
-            gradle build --no-daemon --stacktrace --console=plain 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
-          fi
-
-      - name: Pick the compiled jar
-        if: env.MODE == 'gradle'
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-          shopt -s nullglob
-          JAR=""
-          for f in build/libs/*.jar; do
-            case "$f" in
-              *-sources.jar|*-javadoc.jar|*-dev.jar|*-slim.jar) continue ;;
-            esac
-            JAR="$f"
-            break
-          done
-          if [ -z "$JAR" ]; then
-            echo "::error::No mod jar found in build/libs"
-            ls -la build/libs || true
-            exit 1
-          fi
-          echo "Found $JAR"
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp "$JAR" "$GITHUB_WORKSPACE/dist/${OUT_NAME}.jar"
-
-      - name: Repack the compiled files into a jar
-        if: env.MODE == 'repack'
+      - name: Pack the jar
         shell: bash
         run: |
           cd "$PROJECT_DIR"
@@ -213,7 +174,7 @@ jobs:
                'custom_icon.png' 'README*' '*.zip'
 
           unzip -tq "$OUT"
-          echo "Repacked $(unzip -Z1 "$OUT" | wc -l) files into $OUT"
+          echo "Packed $(unzip -Z1 "$OUT" | wc -l) files into $OUT" | tee -a "$GITHUB_WORKSPACE/build.log"
 
       - name: Check the jar and write the summary
         shell: bash
@@ -236,11 +197,9 @@ jobs:
           {
             echo "## ${OUT_NAME}.jar built"
             echo
-            if [ "$MODE" = "repack" ]; then
-              echo "> **Repacked, not compiled.** The repo has no Gradle project, so the precompiled"
-              echo "> files were zipped into a jar. Code changes need the mod source in the repo."
-              echo
-            fi
+            echo "> **Packed, not compiled.** Made from: ${SOURCE_DESC}."
+            echo "> The code is unchanged. Code changes need the mod source and build-gradle.yml."
+            echo
             echo "### Changelog"
             cat changelog.md
           } >> "$GITHUB_STEP_SUMMARY"
@@ -276,7 +235,7 @@ jobs:
             echo "Run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "Commit: $GITHUB_SHA"
             echo "Name:   ${OUT_NAME:-unknown}"
-            echo "Mode:   ${MODE:-not decided yet}"
+            echo "Source: ${SOURCE_DESC:-not found yet}"
             echo
             echo "-------- Build output --------"
             if [ -f build.log ]; then
