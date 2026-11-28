@@ -1,9 +1,16 @@
 name: Loconautics Builder
 
 # Shows up in the Actions list as e.g. "Build Loconautics 0.1.5BETA"
-run-name: "Build ${{ inputs.jar_name }} ${{ inputs.version }}"
+run-name: "Build ${{ inputs.jar_name || 'Loconautics' }} ${{ inputs.version }}"
 
+# Two ways to start a build:
+#  1. Automatically on every push/commit (uses the defaults: name "Loconautics",
+#     changelog = your commit message)
+#  2. Manually: Actions > Loconautics Builder > Run workflow (custom name/changelog)
 on:
+  push:
+    paths-ignore:
+      - "**.md"
   workflow_dispatch:
     inputs:
       jar_name:
@@ -57,9 +64,9 @@ jobs:
       - name: Prepare name and changelog
         shell: bash
         env:
-          JAR_NAME: ${{ inputs.jar_name }}
+          JAR_NAME: ${{ inputs.jar_name || 'Loconautics' }}
           VERSION: ${{ inputs.version }}
-          CHANGELOG: ${{ inputs.changelog }}
+          CHANGELOG: ${{ inputs.changelog || github.event.head_commit.message || 'No changelog provided' }}
         run: |
           # Keep only safe filename characters
           CLEAN_NAME="$(printf '%s' "$JAR_NAME" | tr -c 'A-Za-z0-9._-' '_')"
@@ -72,8 +79,9 @@ jobs:
           fi
           echo "OUT_NAME=${OUT_NAME}" >> "$GITHUB_ENV"
 
-          # "a | b | c"  ->  markdown bullets
+          # "a | b | c" (or one entry per line)  ->  markdown bullets
           printf '%s' "$CHANGELOG" \
+            | tr -d '\r' \
             | tr '|' '\n' \
             | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
             | sed '/^$/d' \
@@ -98,8 +106,13 @@ jobs:
       - name: Build with Gradle
         shell: bash # bash with pipefail, so a Gradle failure is not hidden by tee
         run: |
-          chmod +x gradlew
-          ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+          else
+            echo "No gradlew found, using the runner's Gradle" | tee build.log
+            gradle build --no-daemon --stacktrace --console=plain 2>&1 | tee -a build.log
+          fi
 
       - name: Pick the mod jar, check the icon, rename
         shell: bash
