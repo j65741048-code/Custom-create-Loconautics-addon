@@ -1,1 +1,189 @@
+name: Loconautics Builder
 
+# Shows up in the Actions list as e.g. "Build Loconautics 0.1.5BETA"
+run-name: "Build ${{ inputs.jar_name }} ${{ inputs.version }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      jar_name:
+        description: "Name of the compiled jar (without .jar)"
+        required: true
+        default: "Loconautics"
+        type: string
+      version:
+        description: "Optional version added to the name, e.g. 0.1.5BETA"
+        required: false
+        default: ""
+        type: string
+      changelog:
+        description: "Changelog. Separate entries with | e.g. Added station button | Fixed ponder"
+        required: true
+        default: "No changelog provided"
+        type: string
+      publish_release:
+        description: "Also publish the jar as a GitHub Release (easy direct download on phone)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write # only used by the optional release step
+
+env:
+  # Put your icon in the repo root with this name and it is copied into the mod.
+  ICON_SOURCE: custom_icon.png
+  # Where the mod keeps its icon inside the jar (neoforge.mods.toml logoFile="icon.png")
+  ICON_TARGET: src/main/resources/icon.png
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare name and changelog
+        shell: bash
+        env:
+          JAR_NAME: ${{ inputs.jar_name }}
+          VERSION: ${{ inputs.version }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          # Keep only safe filename characters
+          CLEAN_NAME="$(printf '%s' "$JAR_NAME" | tr -c 'A-Za-z0-9._-' '_')"
+          CLEAN_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '_')"
+          if [ -z "$CLEAN_NAME" ]; then CLEAN_NAME="Loconautics"; fi
+          if [ -n "$CLEAN_VERSION" ]; then
+            OUT_NAME="${CLEAN_NAME}-${CLEAN_VERSION}"
+          else
+            OUT_NAME="${CLEAN_NAME}"
+          fi
+          echo "OUT_NAME=${OUT_NAME}" >> "$GITHUB_ENV"
+
+          # "a | b | c"  ->  markdown bullets
+          printf '%s' "$CHANGELOG" \
+            | tr '|' '\n' \
+            | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+            | sed '/^$/d' \
+            | sed 's/^/- /' > changelog.md
+          if [ ! -s changelog.md ]; then echo "- No changelog provided" > changelog.md; fi
+
+          echo "Output jar: ${OUT_NAME}.jar"
+          echo "Changelog:"
+          cat changelog.md
+
+      - name: Apply custom icon
+        shell: bash
+        run: |
+          if [ -f "$ICON_SOURCE" ]; then
+            mkdir -p "$(dirname "$ICON_TARGET")"
+            cp "$ICON_SOURCE" "$ICON_TARGET"
+            echo "Custom icon copied from $ICON_SOURCE to $ICON_TARGET"
+          else
+            echo "::warning::$ICON_SOURCE not found, keeping the icon already in the project"
+          fi
+
+      - name: Build with Gradle
+        shell: bash # bash with pipefail, so a Gradle failure is not hidden by tee
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Pick the mod jar, check the icon, rename
+        shell: bash
+        run: |
+          shopt -s nullglob
+          JAR=""
+          for f in build/libs/*.jar; do
+            case "$f" in
+              *-sources.jar|*-javadoc.jar|*-dev.jar|*-slim.jar) continue ;;
+            esac
+            JAR="$f"
+            break
+          done
+          if [ -z "$JAR" ]; then
+            echo "::error::No mod jar found in build/libs"
+            ls -la build/libs || true
+            exit 1
+          fi
+          echo "Found $JAR"
+
+          # The icon must be inside the finished jar
+          if ! unzip -Z1 "$JAR" | grep -qx 'icon.png'; then
+            echo "::error::icon.png is not inside $JAR (check ICON_TARGET at the top of build.yml)"
+            exit 1
+          fi
+          echo "icon.png is inside the jar"
+
+          mkdir -p dist
+          cp "$JAR" "dist/${OUT_NAME}.jar"
+          ls -la dist
+
+          {
+            echo "## ${OUT_NAME}.jar built"
+            echo
+            echo "### Changelog"
+            cat changelog.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Success: the plain .jar, not zipped (needs upload-artifact v7)
+      - name: Upload the jar
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.OUT_NAME }}.jar
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish release (optional)
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" \
+            "dist/${OUT_NAME}.jar" \
+            --title "${OUT_NAME}" \
+            --notes-file changelog.md \
+            --target "$GITHUB_SHA"
+
+      # Failure: a log file, not zipped
+      - name: Collect failure log
+        if: failure()
+        shell: bash
+        run: |
+          LOG="build-failed-${{ github.run_number }}.log"
+          {
+            echo "BUILD FAILED"
+            echo "Run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "Name:   ${OUT_NAME:-unknown}"
+            echo
+            echo "-------- Gradle output --------"
+            if [ -f build.log ]; then
+              cat build.log
+            else
+              echo "Gradle never started. The failure happened in an earlier step"
+              echo "(checkout, Java/Gradle setup, or name/icon prep). Open the run page for details."
+            fi
+          } > "$LOG"
+          echo "FAIL_LOG=$LOG" >> "$GITHUB_ENV"
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.FAIL_LOG }}
+          archive: false
+          if-no-files-found: warn
