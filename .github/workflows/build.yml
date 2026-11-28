@@ -38,10 +38,10 @@ permissions:
   contents: write # only used by the optional release step
 
 env:
-  # Put your icon in the repo root with this name and it is copied into the mod.
+  # Put your icon in the repo root with this name and it is copied into the mod
+  # (it ends up as icon.png at the root of the jar, which is what the mod's
+  # neoforge.mods.toml logoFile="icon.png" points to).
   ICON_SOURCE: custom_icon.png
-  # Where the mod keeps its icon inside the jar (neoforge.mods.toml logoFile="icon.png")
-  ICON_TARGET: src/main/resources/icon.png
 
 jobs:
   build:
@@ -51,15 +51,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Prepare name and changelog
         shell: bash
@@ -92,31 +83,98 @@ jobs:
           echo "Changelog:"
           cat changelog.md
 
+      # Decide how to build:
+      #  gradle = a Gradle project (build.gradle / settings.gradle) exists in the repo,
+      #           in the root or in a subfolder -> compile it
+      #  repack = no source, but the repo holds the compiled mod files
+      #           (META-INF/neoforge.mods.toml, classes, assets) -> zip them into a jar
+      - name: Locate project
+        shell: bash
+        run: |
+          LOG="$GITHUB_WORKSPACE/build.log"
+
+          # shortest path first, so the root project wins over nested ones
+          shortest() { awk '{print length($0), $0}' | sort -n | cut -d' ' -f2- | sed -n 1p; }
+
+          GRADLE_FILE="$(find . -maxdepth 4 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' -o -name 'build.gradle' -o -name 'build.gradle.kts' \) -not -path './.git/*' | shortest)"
+
+          if [ -n "$GRADLE_FILE" ]; then
+            DIR="$(dirname "$GRADLE_FILE")"
+            echo "MODE=gradle" >> "$GITHUB_ENV"
+            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+            echo "Gradle project found in: $DIR" | tee -a "$LOG"
+            exit 0
+          fi
+
+          META="$(find . -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) -not -path './.git/*' | shortest)"
+          if [ -n "$META" ]; then
+            DIR="$(dirname "$(dirname "$META")")"
+            echo "MODE=repack" >> "$GITHUB_ENV"
+            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+            {
+              echo "No Gradle project (build.gradle / settings.gradle) in this repo."
+              echo "Found precompiled mod files in: $DIR"
+              echo "Nothing can be compiled, so the files will be repacked into a jar."
+            } | tee -a "$LOG"
+            exit 0
+          fi
+
+          {
+            echo "ERROR: this repo has no Gradle project and no compiled mod files."
+            echo "Expected a build.gradle / settings.gradle (the mod source), or a"
+            echo "META-INF/neoforge.mods.toml with the compiled classes and assets."
+            echo
+            echo "Files in the repo (top 3 levels):"
+            find . -maxdepth 3 -not -path './.git/*' | sort | sed -n 1,200p
+          } | tee -a "$LOG"
+          echo "::error::No Gradle project and no compiled mod files found in the repo (see the log)"
+          exit 1
+
+      - name: Set up Java 21
+        if: env.MODE == 'gradle'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        if: env.MODE == 'gradle'
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Apply custom icon
         shell: bash
         run: |
-          if [ -f "$ICON_SOURCE" ]; then
-            mkdir -p "$(dirname "$ICON_TARGET")"
-            cp "$ICON_SOURCE" "$ICON_TARGET"
-            echo "Custom icon copied from $ICON_SOURCE to $ICON_TARGET"
+          if [ "$MODE" = "gradle" ]; then
+            DEST="$PROJECT_DIR/src/main/resources/icon.png"
           else
-            echo "::warning::$ICON_SOURCE not found, keeping the icon already in the project"
+            DEST="$PROJECT_DIR/icon.png"
+          fi
+          if [ -f "$ICON_SOURCE" ]; then
+            mkdir -p "$(dirname "$DEST")"
+            cp "$ICON_SOURCE" "$DEST"
+            echo "Custom icon copied from $ICON_SOURCE to $DEST"
+          else
+            echo "::warning::$ICON_SOURCE not found in the repo root, keeping the icon already in the project"
           fi
 
       - name: Build with Gradle
+        if: env.MODE == 'gradle'
         shell: bash # bash with pipefail, so a Gradle failure is not hidden by tee
         run: |
+          cd "$PROJECT_DIR"
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+            ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
           else
-            echo "No gradlew found, using the runner's Gradle" | tee build.log
-            gradle build --no-daemon --stacktrace --console=plain 2>&1 | tee -a build.log
+            echo "No gradlew found, using the runner's Gradle" | tee -a "$GITHUB_WORKSPACE/build.log"
+            gradle build --no-daemon --stacktrace --console=plain 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
           fi
 
-      - name: Pick the mod jar, check the icon, rename
+      - name: Pick the compiled jar
+        if: env.MODE == 'gradle'
         shell: bash
         run: |
+          cd "$PROJECT_DIR"
           shopt -s nullglob
           JAR=""
           for f in build/libs/*.jar; do
@@ -132,21 +190,57 @@ jobs:
             exit 1
           fi
           echo "Found $JAR"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$JAR" "$GITHUB_WORKSPACE/dist/${OUT_NAME}.jar"
+
+      - name: Repack the compiled files into a jar
+        if: env.MODE == 'repack'
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          OUT="$GITHUB_WORKSPACE/dist/${OUT_NAME}.jar"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          rm -f "$OUT"
+
+          # A jar needs a manifest, and it goes in first
+          if [ ! -f META-INF/MANIFEST.MF ]; then
+            mkdir -p META-INF
+            printf 'Manifest-Version: 1.0\r\n\r\n' > META-INF/MANIFEST.MF
+          fi
+          zip -X -q "$OUT" META-INF/MANIFEST.MF
+          zip -X -q -r "$OUT" . \
+            -x 'META-INF/MANIFEST.MF' '.git*' 'dist/*' 'build.log' 'changelog.md' \
+               'custom_icon.png' 'README*' '*.zip'
+
+          unzip -tq "$OUT"
+          echo "Repacked $(unzip -Z1 "$OUT" | wc -l) files into $OUT"
+
+      - name: Check the jar and write the summary
+        shell: bash
+        run: |
+          JAR="dist/${OUT_NAME}.jar"
+          if [ ! -f "$JAR" ]; then
+            echo "::error::$JAR was not created"
+            exit 1
+          fi
 
           # The icon must be inside the finished jar
-          if ! unzip -Z1 "$JAR" | grep -qx 'icon.png'; then
-            echo "::error::icon.png is not inside $JAR (check ICON_TARGET at the top of build.yml)"
+          # (list into a variable first: piping into grep -q can end the pipe early)
+          LIST="$(unzip -Z1 "$JAR")"
+          if ! grep -qx 'icon.png' <<< "$LIST"; then
+            echo "::error::icon.png is not inside $JAR"
             exit 1
           fi
           echo "icon.png is inside the jar"
 
-          mkdir -p dist
-          cp "$JAR" "dist/${OUT_NAME}.jar"
-          ls -la dist
-
           {
             echo "## ${OUT_NAME}.jar built"
             echo
+            if [ "$MODE" = "repack" ]; then
+              echo "> **Repacked, not compiled.** The repo has no Gradle project, so the precompiled"
+              echo "> files were zipped into a jar. Code changes need the mod source in the repo."
+              echo
+            fi
             echo "### Changelog"
             cat changelog.md
           } >> "$GITHUB_STEP_SUMMARY"
@@ -182,13 +276,14 @@ jobs:
             echo "Run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "Commit: $GITHUB_SHA"
             echo "Name:   ${OUT_NAME:-unknown}"
+            echo "Mode:   ${MODE:-not decided yet}"
             echo
-            echo "-------- Gradle output --------"
+            echo "-------- Build output --------"
             if [ -f build.log ]; then
               cat build.log
             else
-              echo "Gradle never started. The failure happened in an earlier step"
-              echo "(checkout, Java/Gradle setup, or name/icon prep). Open the run page for details."
+              echo "No build output was written. The failure happened in an early step"
+              echo "(checkout or name/changelog prep). Open the run page for details."
             fi
           } > "$LOG"
           echo "FAIL_LOG=$LOG" >> "$GITHUB_ENV"
